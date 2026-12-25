@@ -1,17 +1,19 @@
 package org.lokfid.type;
 
 import com.google.common.collect.ArrayListMultimap;
-import java.util.*;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.Set;
 
 public class Song {
-    public String filename;
-    public String name;
-    public String author;
-    public String format;
+    public final String filename;
+    public final String name;
+    public final String author;
+    public final String format;
 
-    public ArrayListMultimap<Integer, Note> notes;
-    public Set<Note> requirements = new HashSet<>();
-    public int length;
+    public final ArrayListMultimap<Integer, Note> notes;
+    public final Set<Note> requirements = new HashSet<>();
+    public final int length;
 
     public Song(String filename, String name, String author, String format, ArrayListMultimap<Integer, Note> notes) {
         this.filename = filename;
@@ -20,7 +22,7 @@ public class Song {
         this.format = format;
         this.notes = notes;
 
-        notes.values().stream().distinct().forEach(requirements::add);
+        requirements.addAll(notes.values());
         length = notes.keySet().stream().max(Comparator.naturalOrder()).orElse(0);
     }
 }

@@ -1,30 +1,38 @@
-package org.lokfid.Utils;
+package org.lokfid.util;
 
 import com.google.common.collect.ArrayListMultimap;
-import net.minecraft.network.chat.Component;
-import org.apache.commons.io.FilenameUtils;
-import org.lokfid.type.Song;
-import org.lokfid.type.Note;
-import org.rusherhack.client.api.utils.ChatUtils;
-
-import javax.sound.midi.*;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import javax.sound.midi.MetaMessage;
+import javax.sound.midi.MidiEvent;
+import javax.sound.midi.MidiMessage;
+import javax.sound.midi.MidiSystem;
+import javax.sound.midi.Sequence;
+import javax.sound.midi.ShortMessage;
+import javax.sound.midi.Track;
+import net.minecraft.ChatFormatting;
+import net.minecraft.network.chat.Component;
+import org.apache.commons.io.FilenameUtils;
+import org.lokfid.type.Note;
+import org.lokfid.type.Song;
+import org.rusherhack.client.api.utils.ChatUtils;
 
+public final class NoteBotUtils {
+    private static final int[] MIDI_PITCHES = {6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
 
-public class NoteBotUtils {
-    private static final int[] NOTE_POSES = {6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}; //parse midi
+    private NoteBotUtils() {
+    }
 
     public static Song parse(Path path) {
-        String string = path.toString();
-        if (string.endsWith(".mid") || string.endsWith(".midi")) {
+        String filename = path.toString();
+        if (filename.endsWith(".mid") || filename.endsWith(".midi")) {
             return parseMidi(path);
-        } else if (string.endsWith(".nbs")) {
+        } else if (filename.endsWith(".nbs")) {
             return parseNbs(path);
         } else {
-            return ErrorParsing();
+            return reportInvalidFormat();
         }
     }
 
@@ -34,10 +42,9 @@ public class NoteBotUtils {
         String author = "Unknown";
 
         try {
-            Sequence seq = MidiSystem.getSequence(path.toFile());
-            int res = seq.getResolution();
-            for (Track track : seq.getTracks()) {
-                long time = 0;
+            Sequence sequence = MidiSystem.getSequence(path.toFile());
+            int resolution = sequence.getResolution();
+            for (Track track : sequence.getTracks()) {
                 long bpm = 120;
 
                 boolean skipNote = false;
@@ -48,15 +55,15 @@ public class NoteBotUtils {
                     MidiEvent event = track.get(i);
                     MidiMessage message = event.getMessage();
 
-                    int ticksPerSecond = (int) (res * (bpm / 60.0));
-                    time = (long) ((1000d / ticksPerSecond) * event.getTick());
+                    int ticksPerSecond = (int) (resolution * (bpm / 60.0));
+                    long time = (long) ((1000d / ticksPerSecond) * event.getTick());
 
                     if (message instanceof ShortMessage msg) {
                         if (msg.getCommand() == 0x90 || msg.getCommand() == 0x80) {
                             int key = msg.getData1();
                             int note = key % 12;
                             if (!skipNote) {
-                                notes.put((int) Math.round(time / 50d), new Note(NOTE_POSES[note], instrument));
+                                notes.put((int) Math.round(time / 50d), new Note(MIDI_PITCHES[note], instrument));
                                 skipNote = true;
                             } else {
                                 skipNote = false;
@@ -71,8 +78,6 @@ public class NoteBotUtils {
                     }
                 }
             }
-
-
         } catch (Exception ignored) {
         }
         return new Song(path.getFileName().toString(), name, author, "MIDI", notes);
@@ -90,16 +95,17 @@ public class NoteBotUtils {
 
             // Skipping most of the headers because we don't need them
             input.skip(version >= 3 ? 5 : version >= 1 ? 3 : 2);
-            String iname = readString(input);
-            String iauthor = readString(input);
-            String ioauthor = readString(input);
-            if (!iname.isEmpty())
-                name = iname;
+            String songName = readString(input);
+            String songAuthor = readString(input);
+            String originalAuthor = readString(input);
+            if (!songName.isEmpty()) {
+                name = songName;
+            }
 
-            if (!ioauthor.isEmpty()) {
-                author = ioauthor;
-            } else if (!iauthor.isEmpty()) {
-                author = iauthor;
+            if (!originalAuthor.isEmpty()) {
+                author = originalAuthor;
+            } else if (!songAuthor.isEmpty()) {
+                author = songAuthor;
             }
 
             readString(input);
@@ -108,8 +114,9 @@ public class NoteBotUtils {
 
             input.skip(23);
             readString(input);
-            if (version >= 4)
+            if (version >= 4) {
                 input.skip(4);
+            }
 
             // Notes
             double tick = -1;
@@ -142,31 +149,35 @@ public class NoteBotUtils {
 
                     int key = input.read() - 33;
                     if (key < 0) {
-                        ChatUtils.print(Component.literal("Note @" + tick + " Key: " + key + " is below the 2-octave range!"));
+                        ChatUtils.print(
+                                Component.literal("Note @" + tick + " Key: " + key + " is below the 2-octave range!")
+                                        .withStyle(ChatFormatting.GOLD));
                         key = Math.floorMod(key, 12);
-                    } else if (key > 25) {
-                        ChatUtils.print(Component.literal("Note @" + tick + " Key: " + key + " is above the 2-octave range!"));
+                    } else if (key > 24) {
+                        ChatUtils.print(
+                                Component.literal("Note @" + tick + " Key: " + key + " is above the 2-octave range!")
+                                        .withStyle(ChatFormatting.GOLD));
                         key = Math.floorMod(key, 12) + 12;
                     }
 
                     notes.put((int) Math.round(tick), new Note(key, instrument));
 
-                    if (version >= 4)
+                    if (version >= 4) {
                         input.skip(4);
+                    }
                 }
             }
-
-
         } catch (IOException e) {
-            ChatUtils.print(Component.literal("Error reading Nbs file!"));
+            ChatUtils.print(Component.literal("Error reading NBS file!").withStyle(ChatFormatting.RED));
         }
         return new Song(path.getFileName().toString(), name, author, "NBS v" + version, notes);
     }
 
-    private static Song ErrorParsing(){
-        ChatUtils.print(Component.literal("Wrong file format, please use .midi or .nbs"));
+    private static Song reportInvalidFormat() {
+        ChatUtils.print(Component.literal("Wrong file format. Use .mid, .midi or .nbs.").withStyle(ChatFormatting.RED));
         return null;
     }
+
     // Reads a little endian short
     private static short readShort(InputStream input) throws IOException {
         return (short) (input.read() & 0xFF | input.read() << 8);

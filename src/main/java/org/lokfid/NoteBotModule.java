@@ -1,420 +1,411 @@
 package org.lokfid;
 
+import java.io.File;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.Map.Entry;
 import net.minecraft.ChatFormatting;
-import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.MutableComponent;
-import net.minecraft.network.chat.Style;
-import org.rusherhack.client.api.events.client.EventUpdate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.world.InteractionHand;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.NoteBlock;
-import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.properties.NoteBlockInstrument;
-import org.lokfid.Utils.NoteBotFileManager;
-import org.lokfid.Utils.NoteBotUtils;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 import org.lokfid.type.Note;
 import org.lokfid.type.Song;
+import org.lokfid.util.NoteBotFileManager;
+import org.lokfid.util.NoteBotUtils;
+import org.rusherhack.client.api.events.client.EventUpdate;
 import org.rusherhack.client.api.feature.command.ModuleCommand;
 import org.rusherhack.client.api.feature.module.ModuleCategory;
 import org.rusherhack.client.api.feature.module.ToggleableModule;
 import org.rusherhack.client.api.utils.ChatUtils;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.Vec3;
 import org.rusherhack.core.command.annotations.CommandExecutor;
+import org.rusherhack.core.command.argument.parser.impl.FileArg;
+import org.rusherhack.core.event.stage.Stage;
 import org.rusherhack.core.event.subscribe.Subscribe;
 
-import java.io.File;
-import java.util.*;
-import java.util.Map.Entry;
-
-
 /**
- * NoteBot rusherhack module
+ * NoteBot RusherHack module
  *
  * @author Lokfid
  */
 @SuppressWarnings({"unused", "SpellCheckingInspection"})
 public class NoteBotModule extends ToggleableModule {
+    private static boolean playing = false;
 
-	/* Status */
-	private static boolean playing = false;
+    private enum LoopMode { OFF, SONG, QUEUE }
+    private static LoopMode loopMode = LoopMode.OFF;
+    private static String currentFile;
+    private static Map<Note, BlockPos> noteBlocks = Map.of();
 
-	/* Some settings */
-	public static boolean loop = false;
-	public static boolean loopqueue = false;
+    private static Song song;
+    private static final List<String> queue = new ArrayList<>();
 
-	/* The loaded song */
-	private static Song song;
-	private final static List<String> queue = new ArrayList<>();
+    private static final Map<BlockPos, Integer> blockPitches = new HashMap<>();
+    private static int timer = -10;
+    private static int tuneDelay = 0;
+    private static BlockPos tuningBlock;
+    private static int tuneAttempts;
 
-	private static final Map<BlockPos, Integer> blockPitches = new HashMap<>();
-	private static int timer = -10;
-	private static int tuneDelay = 0;
+    public NoteBotModule() {
+        super("NoteBot", "NoteBot Module (just turn it on)", ModuleCategory.CLIENT);
+        this.setHidden(true);
+    }
 
-	public NoteBotModule() {
-		super("NoteBot", "NoteBot Module (just turn it on)", ModuleCategory.CLIENT);
-		this.setHidden(true);
-	}
+    @Subscribe(stage = Stage.ON)
+    public void onUpdate(EventUpdate event) {
+        if (!playing) {
+            return;
+        }
+        if (mc.player == null || mc.level == null || mc.gameMode == null || !mc.gameMode.getPlayerMode().isSurvival()) {
+            ChatUtils.print(Component.literal("NoteBot stopped. Playback requires Survival mode.")
+                            .withStyle(ChatFormatting.RED));
+            stop();
+            return;
+        }
+        if (song == null && !loadSong()) {
+            return;
+        }
 
+        if (!tuneBlocks()) {
+            return;
+        }
 
-	@Subscribe
-	private static void onUpdate(EventUpdate event){
-		if (!playing) return;
+        // Loop
+        if (timer - 10 > song.length) {
+            if (loopMode == LoopMode.QUEUE) {
+                queue.add(currentFile);
+            }
+            if (loopMode == LoopMode.SONG) {
+                timer = -10;
+                ChatUtils.print(Component.literal("Looping").withStyle(ChatFormatting.GOLD));
+            } else if (!queue.isEmpty()) {
+                song = null;
+                return;
+            } else {
+                ChatUtils.print(Component.literal("The queue is empty, stopping...").withStyle(ChatFormatting.GOLD));
+                stop();
+                return;
+            }
+        }
 
-		if (song == null) {
-			if (queue.isEmpty()) {
-				ChatUtils.print(Component.literal("§cYou have no songs in your queue!"));
-				stop();
-				return;
-			}
+        if (timer == -10) {
+            ChatUtils.print(Component.literal("Now Playing: ")
+                            .withStyle(ChatFormatting.GOLD)
+                            .append(Component.literal(song.filename).withStyle(ChatFormatting.GREEN)));
+        }
 
-			String cursong = queue.get(0);
+        timer++;
 
-			song = NoteBotUtils.parse(NoteBotFileManager.songdir.resolve(queue.remove(0)));
+        Collection<Note> notes = song.notes.get(timer);
+        if (notes.isEmpty()) {
+            return;
+        }
+        Set<BlockPos> played = new HashSet<>();
+        for (Note note : notes) {
+            BlockPos pos = noteBlocks.get(note);
+            if (played.add(pos)) {
+                playBlock(pos);
+            }
+        }
+    }
 
-			if (loopqueue) queue.add(cursong);
+    @Override
+    public void onEnable() {
+        NoteBotFileManager.init();
+    }
 
-			loadSong();
-		}
+    @Override
+    public void onDisable() {
+        stop();
+    }
 
-		// Tune Noteblocks
-		for (Entry<BlockPos, Integer> e : blockPitches.entrySet()) {
-			int note = getNote(e.getKey());
-			if (note == -1)
-				continue;
+    private static boolean tuneBlocks() {
+        for (Entry<BlockPos, Integer> entry : blockPitches.entrySet()) {
+            BlockPos pos = entry.getKey();
+            int note = getNote(pos);
+            if (note == -1 || !mc.player.isWithinBlockInteractionRange(pos, 0)) {
+                ChatUtils.print(Component.literal("Note block unavailable or out of reach at " + pos.toShortString())
+                                .withStyle(ChatFormatting.RED));
+                stop();
+                return false;
+            }
 
-			if (note != e.getValue()) {
-				if (tuneDelay < 5) {
-					tuneDelay++;
-					return;
-				}
+            if (note == entry.getValue()) {
+                continue;
+            }
+            if (tuneDelay < 5) {
+                tuneDelay++;
+                return false;
+            }
 
-				int neededNote = e.getValue() < note ? e.getValue() + 25 : e.getValue();
-				int reqTunes = Math.min(25, neededNote - note);
-				for (int i = 0; i < reqTunes; i++) {
-					if (mc.gameMode != null) {
-						mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, new BlockHitResult(Vec3.upFromBottomCenterOf(e.getKey(), 1), Direction.UP, e.getKey(), true));
-					}
-				}
+            if (!pos.equals(tuningBlock)) {
+                tuningBlock = pos;
+                tuneAttempts = 0;
+            }
+            if (++tuneAttempts > 10) {
+                ChatUtils.print(Component
+                                .literal("Could not tune the block at " + tuningBlock.toShortString()
+                                        + ". Check block interaction permissions.")
+                                .withStyle(ChatFormatting.RED));
+                stop();
+                return false;
+            }
+            int tuneCount = Math.floorMod(entry.getValue() - note, 25);
+            for (int i = 0; i < tuneCount; i++) {
+                if (mc.gameMode != null) {
+                    mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND,
+                            new BlockHitResult(Vec3.upFromBottomCenterOf(pos, 1), Direction.UP, pos, true));
+                }
+            }
 
-				tuneDelay = 0;
+            tuneDelay = 0;
 
-				return;
-			}
-		}
+            return false;
+        }
+        return true;
+    }
 
-		// Loop
-		if (timer - 10 > song.length) {
-			if (loop) {
-				timer = -10;
-				ChatUtils.print(ChatFormatting.GOLD + "Looping");
-			} else if (!queue.isEmpty()) {
-				song = null;
-				return;
-			} else {
-				ChatUtils.print(Component.literal("§6The queue is empty, stopping..."));
-				stop();
-				return;
-			}
-		}
+    public static int getNote(BlockPos pos) {
+        if (!isNoteBlock(pos)) {
+            return -1;
+        }
 
-		if (timer == -10) {
-			ChatUtils.print(Component.literal("§6Now Playing: §a" + song.filename));
-		}
+        if (mc.level != null) {
+            return mc.level.getBlockState(pos).getValue(NoteBlock.NOTE);
+        }
+        return 0;
+    }
 
-		timer++;
+    public static void playBlock(BlockPos pos) {
+        if (mc.gameMode == null || mc.player == null || !isNoteBlock(pos)) {
+            return;
+        }
+        if (mc.gameMode.startDestroyBlock(pos, Direction.UP)) {
+            // Chat skips vanilla's attack release. End each tap so the same block can play again.
+            mc.gameMode.stopDestroyBlock();
+            mc.player.swing(InteractionHand.MAIN_HAND);
+        }
+    }
 
-		Collection<Note> curNote = song.notes.get(timer);
+    public static NoteBlockInstrument getInstrument(BlockPos pos) {
+        return mc.level.getBlockState(pos).getValue(NoteBlock.INSTRUMENT);
+    }
 
-		for (Entry<BlockPos, Integer> e : blockPitches.entrySet()) {
+    public static boolean isNoteBlock(BlockPos pos) {
+        if (mc.level != null) {
+            return mc.level.getBlockState(pos).getBlock() instanceof NoteBlock
+                    && mc.level.getBlockState(pos.above()).isAir();
+        }
+        return false;
+    }
 
-			for (Note i : curNote){
-				if (isNoteblock(e.getKey()) && (i.pitch == getNote(e.getKey())) && (i.instrument == getInstrumentUnderneath(e.getKey()).ordinal()))
-					playBlock(e.getKey());
-			}
-		}
+    public static void stop() {
+        playing = false;
+        song = null;
+        currentFile = null;
+        noteBlocks = Map.of();
+        blockPitches.clear();
+        timer = -10;
+        tuningBlock = null;
+        tuneDelay = 0;
+    }
 
-	}
+    private static boolean loadSong() {
+        stop();
+        if (queue.isEmpty()) {
+            ChatUtils.print(
+                    Component.literal("Queue empty. Use *notebot queue add <filename>.").withStyle(ChatFormatting.RED));
+            return false;
+        }
+        if (mc.player == null || mc.level == null || mc.gameMode == null || !mc.gameMode.getPlayerMode().isSurvival()) {
+            ChatUtils.print(Component.literal("Start NoteBot in Survival mode.").withStyle(ChatFormatting.RED));
+            return false;
+        }
 
-	@Override
-	public void onEnable() {
-		NoteBotFileManager.init();
-	}
+        String filename = queue.getFirst();
+        Song next = NoteBotUtils.parse(NoteBotFileManager.SONG_DIRECTORY.resolve(filename));
+        if (next == null || next.notes.isEmpty()) {
+            ChatUtils.print(Component.literal("No playable notes in " + filename).withStyle(ChatFormatting.RED));
+            return false;
+        }
 
+        BlockPos eye = BlockPos.containing(mc.player.getEyePosition());
+        Map<Integer, Deque<BlockPos>> available = new TreeMap<>();
+        for (BlockPos pos : BlockPos.withinManhattan(eye, 5, 5, 5)) {
+            if (isNoteBlock(pos) && mc.player.isWithinBlockInteractionRange(pos, 0)) {
+                int instrument = getInstrument(pos).ordinal();
+                available.computeIfAbsent(instrument, key -> new ArrayDeque<>()).add(pos.immutable());
+            }
+        }
 
-	@Override
-	public void onDisable() {
-		NoteBotModule.playing = false;
-		NoteBotModule.song = null;
-	}
+        boolean needsSubstitutes = reportMissingBlocks(next, available);
+        noteBlocks = NoteAssignments.assign(next.requirements, available);
+        if (noteBlocks.isEmpty()) {
+            ChatUtils.print(Component.literal("No playable note blocks in reach. Leave air above them.")
+                            .withStyle(ChatFormatting.RED));
+            return false;
+        }
 
-	public static int getNote(BlockPos pos) {
-		if (!isNoteblock(pos)) return -1;
+        noteBlocks.forEach((note, pos) -> blockPitches.putIfAbsent(pos, note.pitch));
+        if (needsSubstitutes) {
+            ChatUtils.print(Component.literal("NoteBot will substitute nearby note blocks for the missing ones.")
+                            .withStyle(ChatFormatting.GOLD));
+        }
 
-		if (mc.level != null) {
-			return mc.level.getBlockState(pos).getValue(NoteBlock.NOTE);
-		}
-		return 0;
-	}
-	public static void playBlock(BlockPos pos) {
-		if (!isNoteblock(pos)) return;
-		if (mc.gameMode != null) {
-			mc.gameMode.startDestroyBlock(pos, Direction.UP);
-		}
-		if (mc.player != null) {
-			mc.player.swing(InteractionHand.MAIN_HAND);
-		}
-	}
+        currentFile = queue.removeFirst();
+        song = next;
+        playing = true;
+        ChatUtils.print(Component.literal("Tuning " + blockPitches.size() + " note blocks for " + filename)
+                        .withStyle(ChatFormatting.GOLD));
+        return true;
+    }
 
-	public static NoteBlockInstrument getInstrumentUnderneath(BlockPos pos) {
-		if (!isNoteblock(pos)) return NoteBlockInstrument.HARP;
+    private static boolean reportMissingBlocks(Song next, Map<Integer, Deque<BlockPos>> available) {
+        NoteBlockInstrument[] instruments = NoteBlockInstrument.values();
+        Map<NoteBlockInstrument, Integer> required = new EnumMap<>(NoteBlockInstrument.class);
+        for (Note note : next.requirements) {
+            required.merge(instruments[note.instrument], 1, Integer::sum);
+        }
 
-		// Retrieve the block underneath
-		BlockPos posUnderneath = pos.below();
-		if (mc.level != null) {
-			Block blockUnderneath = mc.level.getBlockState(posUnderneath).getBlock();
+        boolean missing = false;
+        for (Entry<NoteBlockInstrument, Integer> entry : required.entrySet()) {
+            NoteBlockInstrument instrument = entry.getKey();
+            Deque<BlockPos> blocks = available.get(instrument.ordinal());
+            int count = entry.getValue() - (blocks == null ? 0 : blocks.size());
+            if (count > 0) {
+                missing = true;
+                String unit = count == 1 ? "note block" : "note blocks";
+                String message = "Missing " + count + " " + instrument.name() + " " + unit;
+                ChatUtils.print(Component.literal(message).withStyle(ChatFormatting.GOLD));
+            }
+        }
+        return missing;
+    }
 
-			// Return the instrument associated with the block underneath
-			return blockToInstrument(blockUnderneath);
-		}
-		return null;
-	}
-	public static NoteBlockInstrument blockToInstrument(Block block) {
+    public static final class SongArg extends FileArg {
+        public SongArg() {
+            super(NoteBotFileManager.SONG_DIRECTORY.toFile(), SongArg::isSong);
+        }
 
-		// Specific block checks
-		ResourceLocation blockId = BuiltInRegistries.BLOCK.getKey(block);
-		String blockIdString = blockId.toString();
-		NoteBlockInstrument instrument = NoteBlockInstrument.HARP;  // Default to Harp for any other block
+        private static boolean isSong(File file) {
+            String name = file.getName();
+            return file.isFile() && (name.endsWith(".nbs") || name.endsWith(".mid") || name.endsWith(".midi"));
+        }
+    }
 
+    @Override
+    public ModuleCommand createCommand() {
+        return new ModuleCommand(this) {
+            @CommandExecutor(subCommand = "queue list")
+            private static Component listQueue() {
+                MutableComponent list = Component.literal("Queue:").withStyle(ChatFormatting.GOLD);
+                for (int i = 0; i < queue.size(); i++) {
+                    list.append("\n - ")
+                            .append(Component.literal(i + ": ").withStyle(ChatFormatting.YELLOW))
+                            .append(Component.literal(queue.get(i)).withStyle(ChatFormatting.GREEN));
+                }
+                return list;
+            }
 
-		if (blockIdString.equals("minecraft:dirt" ) || blockIdString.equals("minecraft:air")) {
-			return NoteBlockInstrument.HARP;
-		} else if (blockIdString.equals("minecraft:clay")) {
-			return NoteBlockInstrument.FLUTE;
-		} else if (blockIdString.equals("minecraft:gold_block")) {
-			return NoteBlockInstrument.BELL;
-		} else if (blockIdString.equals("minecraft:packed_ice")) {
-			return NoteBlockInstrument.CHIME;
-		} else if (blockIdString.equals("minecraft:bone_block")) {
-			return NoteBlockInstrument.XYLOPHONE;
-		} else if (blockIdString.equals("minecraft:iron_block")) {
-			return NoteBlockInstrument.IRON_XYLOPHONE;
-		} else if (blockIdString.equals("minecraft:soul_sand")) {
-			return NoteBlockInstrument.COW_BELL;
-		} else if (blockIdString.equals("minecraft:pumpkin")) {
-			return NoteBlockInstrument.DIDGERIDOO;
-		} else if (blockIdString.equals("minecraft:emerald_block")) {
-			return NoteBlockInstrument.BIT;
-		} else if (blockIdString.equals("minecraft:hay_block")) {
-			return NoteBlockInstrument.BANJO;
-		} else if (blockIdString.equals("minecraft:glowstone")) {
-			return NoteBlockInstrument.PLING;
-		} else if (blockIdString.equals("minecraft:sand") || blockIdString.equals("minecraft:gravel") || blockIdString.equals("minecraft:concrete_powder")) {
-			return NoteBlockInstrument.SNARE;
-		} else if (Arrays.asList("minecraft:stone", "minecraft:cobblestone", "minecraft:blackstone", "minecraft:netherrack", "minecraft:nylium", "minecraft:obsidian",
-				"minecraft:quartz", "minecraft:sandstone", "minecraft:ores", "minecraft:bricks", "minecraft:corals",
-				"minecraft:respawn_anchor", "minecraft:bedrock", "minecraft:concrete").contains(blockIdString)) {
-			return NoteBlockInstrument.BASEDRUM;
-		} else if (blockIdString.equals("minecraft:glass")) {
-			return NoteBlockInstrument.HAT;
-		}
+            @CommandExecutor(subCommand = "queue add")
+            @CommandExecutor.Argument("song file")
+            private static Component addToQueue(@CommandExecutor.Parser(SongArg.class) File songFile) {
+                Path path = songFile.toPath().normalize();
+                if (path.isAbsolute() || path.startsWith("..")
+                        || !SongArg.isSong(NoteBotFileManager.SONG_DIRECTORY.resolve(path).toFile())) {
+                    return Component.literal("Song not found. Choose a .nbs, .mid or .midi file.")
+                            .withStyle(ChatFormatting.GOLD);
+                }
 
+                String name = path.toString();
+                queue.add(name);
+                return Component.literal("Added ")
+                        .withStyle(ChatFormatting.GOLD)
+                        .append(Component.literal(name).withStyle(ChatFormatting.GREEN))
+                        .append(" to the queue");
+            }
 
-		SoundType material = block.defaultBlockState().getSoundType();
+            @CommandExecutor(subCommand = "queue del")
+            @CommandExecutor.Argument("index")
+            private static Component removeFromQueue(int index) {
+                if (index < 0 || index >= queue.size()) {
+                    return Component.literal("Index out of bounds.").withStyle(ChatFormatting.RED);
+                }
+                String name = queue.remove(index);
+                return Component.literal("Removed ")
+                        .withStyle(ChatFormatting.GOLD)
+                        .append(Component.literal(name).withStyle(ChatFormatting.GREEN))
+                        .append(" at ")
+                        .append(Component.literal(String.valueOf(index)).withStyle(ChatFormatting.YELLOW))
+                        .append(" from the queue.");
+            }
 
-		// Check for blocks with specific materials
-		if (material.equals(SoundType.WOOD)) {
-			return NoteBlockInstrument.BASS;
-		}
-		if (material.equals(SoundType.WOOL)) {
-			return NoteBlockInstrument.GUITAR;
-		}
-		if (material.equals(SoundType.GLASS)) {
-			return NoteBlockInstrument.HAT;
-		}
-		if (material.equals(SoundType.STONE)) {
-			return NoteBlockInstrument.BASEDRUM;
-		}
+            @CommandExecutor(subCommand = "queue clear")
+            private static Component clearQueue() {
+                int count = queue.size();
+                queue.clear();
+                return Component.literal("Cleared ")
+                        .withStyle(ChatFormatting.GOLD)
+                        .append(Component.literal(String.valueOf(count)).withStyle(ChatFormatting.GREEN))
+                        .append(" songs from the queue.");
+            }
 
-		return instrument;
-	}
-	public static boolean isNoteblock(BlockPos pos) {
-		// Checks if this block is a noteblock and the noteblock can be played
-		if (mc.level != null) {
-			return mc.level.getBlockState(pos).getBlock() instanceof NoteBlock && mc.level.getBlockState(pos.above()).isAir();
-		}
-		return false;
-	}
+            @CommandExecutor(subCommand = "start")
+            private void startPlayback() {
+                if (!NoteBotModule.this.isHidden()) {
+                    NoteBotModule.this.setHidden(true);
+                }
+                if (!NoteBotModule.this.isToggled()) {
+                    NoteBotModule.this.toggle();
+                }
+                if (playing) {
+                    ChatUtils.print(Component.literal("NoteBot is already running.").withStyle(ChatFormatting.GOLD));
+                    return;
+                }
+                loadSong();
+            }
 
-	public static void stop() {
-		playing = false;
-		song = null;
-		blockPitches.clear();
-		timer = -10;
-		tuneDelay = 0;
-	}
+            @CommandExecutor(subCommand = "stop")
+            private Component stopPlayback() {
+                stop();
+                if (NoteBotModule.this.isToggled()) {
+                    NoteBotModule.this.toggle();
+                }
+                return Component.literal("NoteBot stopped").withStyle(ChatFormatting.GOLD);
+            }
 
-	public static void loadSong() {
-		blockPitches.clear();
-		if(mc.gameMode != null) {
-			if (!mc.gameMode.getPlayerMode().isSurvival()) {
-				ChatUtils.print(Component.literal("§cNot in Survival mode!"));
-				return;
-			} else if (song == null) {
-				ChatUtils.print(Component.literal("§6No song in queue!, Use §c*notebot queueadd §6to add a song."));
-				return;
-			}
-		}
-		timer = -10;
+            @CommandExecutor(subCommand = "loop song")
+            private static Component toggleSongLoop() {
+                return toggleLoop(LoopMode.SONG);
+            }
 
-		if (mc.player != null) {
-			BlockPos playerEyePos = new BlockPos((int) mc.player.getEyePosition().x, (int) mc.player.getEyePosition().y, (int) mc.player.getEyePosition().z);
+            @CommandExecutor(subCommand = "loop queue")
+            private static Component toggleQueueLoop() {
+                return toggleLoop(LoopMode.QUEUE);
+            }
+        };
+    }
 
-			List<BlockPos> noteblocks = BlockPos.withinManhattanStream(playerEyePos, 5, 5, 5).filter(NoteBotModule::isNoteblock).map(BlockPos::immutable).toList();
-
-			HashMap<NoteBlockInstrument, Integer> requiredInstruments = new HashMap<>();
-			HashMap<NoteBlockInstrument, Integer> foundInstruments = new HashMap<>();
-
-			for (Note note : song.requirements) {
-				NoteBlockInstrument instrument = NoteBlockInstrument.values()[note.instrument];
-				requiredInstruments.put(instrument, requiredInstruments.getOrDefault(instrument, 0) + 1);
-				for (BlockPos pos : noteblocks) {
-					if (blockPitches.containsKey(pos)) continue;
-
-					NoteBlockInstrument blockInstrument = getInstrumentUnderneath(pos);
-					if (note.instrument == blockInstrument.ordinal() && blockPitches.entrySet().stream().filter(e -> e.getValue() == note.pitch).noneMatch(e -> getInstrumentUnderneath(e.getKey()).ordinal() == blockInstrument.ordinal())) {
-						blockPitches.put(pos, note.pitch);
-						foundInstruments.put(blockInstrument, foundInstruments.getOrDefault(blockInstrument, 0) + 1);
-						break;
-					}
-				}
-			}
-
-			for (NoteBlockInstrument instrument : requiredInstruments.keySet()) {
-				int requiredCount = requiredInstruments.get(instrument);
-				int foundCount = foundInstruments.getOrDefault(instrument, 0);
-				int missingCount = requiredCount - foundCount;
-
-				if (missingCount > 0) {
-					ChatUtils.print(Component.literal("§6Warning: Missing §c" + missingCount + " §6" + instrument + " Noteblocks"));
-				}
-			}
-		}
-	}
-
-	/*
-	Create Command
-	this code is shit but i will do nothing about it :D
-	p.s. John said to make it like this and it works so its fine
-	*/
-	@Override
-	public ModuleCommand createCommand() {
-		return new ModuleCommand(this){
-
-			@CommandExecutor(subCommand = "queue list")
-			private static Component queue() {
-				final MutableComponent l1 = Component.literal("Queue:").withStyle(ChatFormatting.GOLD);
-				final MutableComponent list = Component.empty().append(l1);
-				for (int i = 0; i < NoteBotModule.queue.size(); i++) {
-					final MutableComponent l2 = Component.literal("\n - ").withStyle(ChatFormatting.GOLD);
-					final MutableComponent l3 = Component.literal(String.valueOf(i)).withStyle(ChatFormatting.YELLOW);
-					final MutableComponent l4 = Component.literal(": ").withStyle(ChatFormatting.YELLOW);
-					final MutableComponent l5 = Component.literal(NoteBotModule.queue.get(i)).withStyle(ChatFormatting.GREEN);
-					list.append(l2).append(l3).append(l4).append(l5);
-				}
-
-				return list;
-			}
-
-			@CommandExecutor(subCommand = "queue add")
-			@CommandExecutor.Argument({"string"})
-			private static Component queueadd(String string) {
-				final MutableComponent exists = Component.literal("File doesn't exist").withColor(0xFFAA00);
-				if (string != null) {
-					File file = new File(mc.gameDirectory.getPath() + "/rusherhack/notebot/songs/" + string);
-					if (file.exists()) {
-						NoteBotModule.queue.add(string);
-						final MutableComponent l1 = Component.literal("Added ").withColor(0xFFAA00);
-						final MutableComponent l2 = Component.literal(" to the queue").withColor(0xFFAA00);
-						return Component.empty()
-								.append(l1)
-								.append(string).withStyle(Style.EMPTY.withColor(0x55FF55))
-								.append(l2);
-					} else {
-						return exists;
-					}
-				}
-				return exists;
-			}
-
-			@CommandExecutor(subCommand = "queue del")
-			@CommandExecutor.Argument({"index"})
-			private static Component queuedelcommand(int index) {
-
-				String name;
-				final MutableComponent outofbounds = Component.literal("Index out of bounds.").withColor(0xFF5555);
-				final MutableComponent l1 = Component.literal("Removed").withColor(0xFFAA00);
-				final MutableComponent l2 = Component.literal("at").withColor(0xFFAA00);
-				final MutableComponent l3 = Component.literal("from the queue.").withColor(0xFFAA00);
-				final MutableComponent l4 = Component.literal(String.valueOf(index)).withColor(0xFFFF55);
-				try {
-					name = NoteBotModule.queue.remove(index);
-				} catch (IndexOutOfBoundsException e) {
-					return outofbounds;
-				}
-				return Component.empty()
-						.append(l1).append(" " + name + " ").withColor(0x55FF55)
-						.append(l2)
-						.append(" ")
-						.append(l4)
-						.append(" ")
-						.append(l3);
-			}
-
-			@CommandExecutor(subCommand = "queue clear")
-			private static Component queueclearcommand() {
-				int amount = NoteBotModule.queue.size();
-				NoteBotModule.queue.clear();
-				final MutableComponent l1 = Component.literal("Cleared ").withColor(0xFFAA00);
-				final MutableComponent l2 = Component.literal(String.valueOf(amount)).withColor(0x55FF55);
-				final MutableComponent l3 = Component.literal(" songs from the queue.").withColor(0xFFAA00);
-				final MutableComponent lspace = Component.literal("");
-				return Component.empty().append(l1).append(l2).append(lspace).append(l3);
-			}
-
-
-			@CommandExecutor(subCommand = "start")
-			private void startcommand() {
-				if (!NoteBotModule.this.isHidden()) NoteBotModule.this.setHidden(true);
-				if(!NoteBotModule.this.isToggled()) NoteBotModule.this.toggle();
-				NoteBotModule.playing = true;
-			}
-
-			@CommandExecutor(subCommand = {"stop"})
-			private Component stopcommand() {
-				stop();
-				if (NoteBotModule.this.isToggled()) NoteBotModule.this.toggle();
-				return Component.literal(ChatFormatting.GOLD + "NoteBot stopped");
-			}
-
-			@CommandExecutor(subCommand = {"loop song"})
-			private static Component loopcommand(){
-				if (loopqueue) return Component.literal(ChatFormatting.GOLD + "Turn off queue loop 1st");
-				loop = !loop;
-				return Component.literal(ChatFormatting.GOLD + "Song looping set to " + ChatFormatting.GREEN + (loop ? "true" : "false"));
-			}
-
-			@CommandExecutor(subCommand = {"loop queue"})
-			private static Component loopqueuecommand(){
-				if (loop) return Component.literal(ChatFormatting.GOLD + "Turn off song loop 1st");
-				loopqueue = !loopqueue;
-				return Component.literal(ChatFormatting.GOLD + "Queue looping set to " + ChatFormatting.GREEN + (loopqueue ? "true" : "false"));
-			}
-		};
-	}
-
+    private static Component toggleLoop(LoopMode requested) {
+        LoopMode previous = loopMode;
+        loopMode = previous == requested ? LoopMode.OFF : requested;
+        MutableComponent message = Component.empty().withStyle(ChatFormatting.GOLD);
+        if (previous != LoopMode.OFF) {
+            message.append(previous == LoopMode.SONG ? "Song loop " : "Queue loop ")
+                    .append(Component.literal("disabled").withStyle(ChatFormatting.RED));
+        }
+        if (loopMode != LoopMode.OFF) {
+            if (previous != LoopMode.OFF) {
+                message.append(". ");
+            }
+            message.append(loopMode == LoopMode.SONG ? "Song loop " : "Queue loop ")
+                    .append(Component.literal("enabled").withStyle(ChatFormatting.GREEN));
+        }
+        return message;
+    }
 }
