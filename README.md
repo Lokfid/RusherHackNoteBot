@@ -1,4 +1,4 @@
-## NoteBot for rusherhack
+## NoteBot for RusherHack (Minecraft 1.21.11)
 
 Notebot Plugin for rusherhack
 
@@ -9,7 +9,7 @@ Notebot Plugin for rusherhack
  
   to start put .nbs and .midi/mid files to .minecraft/rusherhack/notebot/songs
   
-  do `*notebot queue add <filename>` (example Megalovania.nbs)
+  type `*notebot queue add ` and press Tab to complete a song filename (.nbs, .mid, or .midi).
   
   and `*notebot start`
   
@@ -19,6 +19,7 @@ Notebot Plugin for rusherhack
   if you want a song to be looped do `*notebot loop song` and if you want your queue to be looped do `*notebot loop queue`
   
 ### Building
+ - Use JDK 21.
  - `git clone https://github.com/Lokfid/RusherHackNoteBot`
  - `cd RusherHackNoteBot`
  - `./gradlew build`
